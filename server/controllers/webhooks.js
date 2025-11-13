@@ -1,33 +1,52 @@
-import express from 'express'
-import 'dotenv/config'
-import cors from 'cors'
-import connectDB from './configs/db.js'
-import userRouter from './routes/userRoutes.js'
-import chatRouter from './routes/chatRoutes.js'
-import messageRouter from './routes/messageRoutes.js'
-import creditRouter from './routes/creditRoutes.js'
-import { stripeWebhooks } from './controllers/webhooks.js'
+import Stripe from "stripe";
+import Transaction from "../models/Transaction.js";
+import User from "../models/User.js";
 
-const app = express()
+export const stripeWebhooks = async (request, response)=>{
+    const stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
+    const sig = request.headers["stripe-signature"]
 
-await connectDB()
+    let event;
 
-// Stripe Webhooks
-app.post('/api/stripe', express.raw({type: 'application/json'}), stripeWebhooks)
+    try {
+        event = stripe.webhooks.constructEvent(request.body, sig, process.env.STRIPE_WEBHOOK_SECRET)
+    } catch (error) {
+        return response.status(400).send(`Webhook Error: ${error.message}`)
+    }
 
-// Middleware
-app.use(cors())
-app.use(express.json())
+    try {
+        switch (event.type) {
+            case "payment_intent.succeeded":{
+                const paymentIntent = event.data.object;
+                const sessionList = await stripe.checkout.sessions.list({
+                     payment_intent: paymentIntent.id,
+                })
 
-// Routes
-app.get('/', (req, res)=> res.send('Server is Live!'))
-app.use('/api/user', userRouter)
-app.use('/api/chat', chatRouter)
-app.use('/api/message', messageRouter)
-app.use('/api/credit', creditRouter)
+                const session = sessionList.data[0];
+                const {transactionId, appId} = session.metadata;
 
-const PORT = process.env.PORT || 3000
+                if(appId === 'quickgpt'){
+                    const transaction = await Transaction.findOne({_id: transactionId, isPaid: false})
 
-app.listen(PORT, ()=>{
-    console.log(`Server is running on port ${PORT}`)
-})
+                    // Update credits in user account
+                    await User.updateOne({_id: transaction.userId}, {$inc: {credits: transaction.credits }})
+
+                     // Update credit Payment status
+                      transaction.isPaid = true;
+                      await transaction.save();
+                }else{
+                    return response.json({received: true, message: "Ignored event: Invalid app"})
+                }
+                break;
+            }
+                
+            default:
+                console.log("Unhandled event type:", event.type)
+                break;
+        }
+        response.json({received: true})
+    } catch (error) {
+        console.error("Webhook processing error:", error)
+        response.status(500).send("Internal Server Error")
+    }
+}
